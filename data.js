@@ -919,5 +919,125 @@ const cases = [
       "- 회차를 입력한 행사와 입력하지 않은 행사를 구분하여 저장하도록 구성했다.\n- 회차가 없는 행사에서는 기본 회차를 생성하도록 처리했다.\n- 기본 회차 저장 시 행사 ID, 신청 기간, 참가비 유형 및 금액을 연결하도록 구성했다.\n\n> 실제 테스트 통과 여부는 현재 확인 가능한 기록만으로 확정하지 않았다.",
     limitations:
       "다음 프로젝트에서는 기능을 구현하기 전에 해당 데이터가 후속 기능에서 어떻게 사용되는지 먼저 확인해야 한다.\n\n특히 참가 신청처럼 특정 데이터의 ID를 기준으로 동작하는 기능은, 예외적인 데이터가 들어왔을 때 별도 로직을 계속 추가하기보다 **공통 구조를 유지할 수 있는 방법**을 먼저 고민해야 한다.\n\n이번 경험을 통해 화면에 보이는 기능만 구현하는 것이 아니라, **이후 연결되는 신청·결제·취소 기능까지 고려해 데이터 구조를 설계하는 것**이 중요하다는 점을 배웠다.",
-  }
+  },
+{
+  "memberId": "m5",
+  "title": "기업 등록증 교체 시 DB 결과에 따른 파일 정리",
+  "category": "Backend",
+  "tags": [
+    "TransactionTemplate",
+    "TransactionSynchronization",
+    "파일 업로드",
+    "데이터 정합성"
+  ],
+  "draft": false,
+  "featured": false,
+  "summary": "DB 롤백으로 실제 파일 저장까지 복구할 수 없는 위험을 확인했습니다. 커밋 성공 후 기존 파일을 삭제하고, DB 처리 실패 시 새 파일을 정리하도록 구현했습니다.",
+  "background": "기업 인증 정보 수정 시 새 사업자등록증을 제출하도록 구현했습니다. 공통 파일 저장 기능을 활용해 새 파일을 올리고, 반환된 저장 키를 Company에 연결해야 했습니다.",
+  "symptoms": "새 파일 저장 후 DB가 실패하면 미참조 파일이 남을 수 있습니다. 반대로 기존 파일을 먼저 삭제하면 DB가 롤백돼도 증빙을 복원할 수 없습니다. 실제 파일 유실 사고가 아니라 기능 추가 과정에서 발견한 위험입니다.",
+  "analysis": "파일 저장소는 JPA 트랜잭션의 관리 대상이 아닙니다. 또한 선언적 트랜잭션은 메서드 반환 후 프록시에서 커밋할 수 있어, 메서드 내부 try-catch만으로 커밋 예외까지 처리한다고 볼 수 없었습니다.",
+  "alternatives": "| 방법 | 장점 | 한계·판단 |\n|---|---|---|\n| 기존 파일 선삭제 | 단순한 처리 순서 | 롤백 시 복원 불가. 실제 과거 구현이 아닌 위험 비교안 |\n| 기존 파일 모두 보관 | 삭제로 인한 유실 방지 | 미참조 파일 누적. 사후 비교안 |\n| DB 결과별 파일 정리 | 기존 증빙을 커밋까지 보존 | 선택. 정리 실패는 별도 관리 필요 |",
+  "decision": "CompanyService.update()에 NOT_SUPPORTED를 적용하고 파일 업로드 후 REQUIRES_NEW 설정의 TransactionTemplate으로 DB 작업을 실행했습니다. execute()의 바깥 catch에서 일반적인 커밋 실패 예외도 처리하고, 기존 파일 삭제는 afterCommit()에 등록했습니다.",
+  "beforeCode": "// 변경 전 — 9a997d8^, CompanyService.update(): 당시에는 파일 교체 기능 연결 전의 일반 DB 수정 구조였습니다.\n\n@Transactional\npublic CompanyResponse.DetailDTO update(\n        Long id, CompanyRequest.UpdateDTO updateDTO, HttpSession session) {\n    Company company = companyRepository.findById(id)\n            .orElseThrow(() -> new Exception404(\"해당 기업을 찾을 수 없습니다.\"));\n    // 기업 정보 수정 로직 생략\n}",
+  "afterCode": "// 변경 후 — 핵심 발췌: 파일 업로드 후 DB 작업을 실행하고, 예외 시 새 파일을 정리합니다. 실제 코드는 삭제 실패도 기록합니다.\n\nfinal FileStorageResult storedFile = updateDTO.hasBusinessCertificate()\n        ? fileStorage.upload(updateDTO.getBusinessCertificate()) : null;\ntry {\n    return transactionTemplate.execute(transactionStatus -> {\n        // 기업 락 조회·검증·새 저장 키 반영·응답 생성\n    });\n} catch (RuntimeException | Error failure) {\n    if (storedFile != null) {\n        try {\n            fileStorage.delete(storedFile.getStorageKey());\n        } catch (RuntimeException cleanupFailure) {\n            failure.addSuppressed(cleanupFailure);\n            // 정리 실패 로그 생략\n        }\n    }\n    throw failure;\n}\n\n// 기존 키가 있고 새 파일로 교체되는 경우에는 다음 콜백을 등록합니다. 바로 삭제하는 것이 아니라 커밋 이후 실행됩니다.\n\nTransactionSynchronizationManager.registerSynchronization(\n        new TransactionSynchronization() {\n            @Override\n            public void afterCommit() {\n                try {\n                    fileStorage.delete(previousStorageKey);\n                } catch (RuntimeException cleanUpFailure) {\n                    // 실제 코드는 정리 실패 로그 기록\n                }\n            }\n        }\n);",
+  "verification": "과거 웹에서 교체 전후 저장 키 갱신을 확인했습니다. 이번 기존 CompanyServiceTest는 6건 중 4건이 락 조회 메서드와 Mock 설정 불일치로 실패했습니다. 따라서 커밋·롤백에 따른 파일 정리는 이번 테스트로 입증하지 못했으며, 실제 저장소를 사용하는 통합 테스트가 필요합니다.",
+  "limitations": "삭제 실패 재시도와 프로세스 강제 종료 복구는 미구현입니다. 커밋 결과가 불명확한 장애도 추가 고려가 필요합니다. DB 롤백과 외부 파일 보상 처리는 구분해야 하며, 이 구현은 완전한 원자성을 보장하는 분산 트랜잭션이 아닙니다.",
+  "id": "case-030"
+},
+{
+  "memberId": "m5",
+  "title": "사업자 사전 검증과 최종 제출 정보의 동일성 확인",
+  "category": "Backend",
+  "tags": [
+    "HttpSession",
+    "외부 API",
+    "서버 검증",
+    "유효기간"
+  ],
+  "draft": false,
+  "featured": false,
+  "summary": "검증 후 입력값이 바뀌는 위험을 막기 위해 서버 세션에 성공 정보를 저장하고, 최종 제출값과 유효기간을 확인했습니다.",
+  "background": "기업 가입·수정 과정에서 국세청 API로 사업자등록번호·대표자명·개업일자를 확인했습니다. 사용자가 제출 전에 결과를 확인하도록 별도 검증 버튼을 추가했습니다. 이 API는 증빙 파일을 읽는 OCR 기능이 아닙니다.",
+  "symptoms": "사전 검증과 저장이 분리되면 A 정보로 검증한 뒤 B 정보로 제출할 수 있습니다. 브라우저의 인증 완료 표시만으로는 최종 저장값을 보장할 수 없었습니다. 실제 부정 가입 사고가 아닌 요청 분리 과정에서 발견한 위험입니다.",
+  "analysis": "검증 성공 여부만으로는 어떤 정보를 검증했는지 알 수 없습니다. 서버가 검증한 값과 시각을 보관하고 최종 요청과 비교해야 했습니다. 이전 코드는 저장 시 API를 직접 호출했으므로, 이전부터 우회가 가능했다고 단정하지 않았습니다.",
+  "alternatives": "| 방법 | 장점 | 한계·판단 |\n|---|---|---|\n| 저장 시 API 호출 | 제출값 직접 확인 | 실제 이전 방식. 저장이 외부 장애·응답시간에 의존 |\n| 사전 검증 후 다시 API 호출 | 최종 시점 재확인 | 호출 중복. 사후 비교안 |\n| 세션의 검증값과 비교 | 유효기간 내 중복 호출 없이 확인 | 선택. 세션·다중 탭 관리 필요 |",
+  "decision": "MATCHED일 때만 입력 3종과 검증 시각을 세션에 저장했습니다. 최종 가입·수정에서는 기록 존재 여부, 10분 유효기간, 입력 일치를 검사했습니다. 화면에서도 입력 변경 시 검증 상태를 초기화하고, 저장 성공 후 서버 기록을 제거했습니다.",
+  "beforeCode": "// 변경 전 — 2687273^, CompanyService.update(): API 직접 호출 방식입니다.\n\nverificationStatus = businessVerificationService.verify(\n        businessNumber, representativeName, openedOn);\ncompany.recordBusinessVerification(verificationStatus);",
+  "afterCode": "// 변경 후 — BusinessVerificationSessionService.requireVerifiedBusiness(): 실제 검사 부분입니다.\n\nif (verificationSession == null) {\n    throw new Exception400(\"사업자 검증을 먼저 해주세요.\");\n}\nif (verificationSession.isExpired(Instant.now())) {\n    session.removeAttribute(SESSION_KEY);\n    throw new Exception400(\"사업자 검증 유효기간이 지났습니다. 다시 검증해주세요.\");\n}\nif (!verificationSession.matches(businessNumber, representativeName, openedOn)) {\n    session.removeAttribute(SESSION_KEY);\n    throw new Exception400(\"사업자 정보가 변경되었습니다. 다시 검증해주세요.\");\n}",
+  "verification": "기존 검증 세션 테스트 25건이 통과했습니다. 성공 기록 저장, 실패 시 이전 기록 제거, 값 불일치, 세션 부재·분리, 정확히 10분부터 만료되는 경계를 확인했습니다. API 서비스는 Mock이며 실제 국세청 연결 검증과는 다릅니다. 과거 웹에서는 검증 후 입력 변경 차단과 정상 가입 후 PENDING 저장을 확인했습니다.",
+  "limitations": "여러 탭이 같은 검증 기록을 공유하고, 검사 자체가 기록을 원자적으로 소비하지는 않습니다. 세션별 synchronized는 다중 서버 락이 아닙니다. 검증 성공 여부뿐 아니라 검증한 정보와 최종 요청의 동일성을 서버가 확인해야 한다는 점을 배웠습니다.",
+  "id": "case-031"
+},
+{
+  "memberId": "m5",
+  "title": "개인·기업 계정 간 이메일 중복 검사 통합",
+  "category": "Backend",
+  "tags": [
+    "JPA",
+    "이메일 인증",
+    "공통 서비스",
+    "TOCTOU"
+  ],
+  "draft": false,
+  "featured": false,
+  "summary": "User와 Company의 이메일 중복 검사를 공통 서비스로 모아 인증번호 발송과 최종 가입에 같은 기준을 적용했습니다.",
+  "background": "개인회원과 기업회원은 독립 계정이며 별도 테이블을 사용했습니다. 로그인 식별자인 이메일은 두 계정 영역 전체에서 중복을 금지하기로 했습니다.",
+  "symptoms": "개인 가입에서 User만 확인하면 Company에 등록된 주소를 놓칠 수 있습니다. 인증번호 발송에도 같은 검사가 없으면 사용자가 불필요하게 인증을 진행하게 됩니다.",
+  "analysis": "발송·가입 흐름의 Repository 호출을 비교했습니다. 계정별로 분리된 검사만으로는 전체 계정 정책을 일관되게 적용하기 어려웠습니다.",
+  "alternatives": "| 방법 | 장점 | 한계·판단 |\n|---|---|---|\n| 가입 유형의 테이블만 검사 | 적은 조회 | 전체 중복 금지와 불일치. 논의 후 미선택 |\n| 호출 지점마다 두 조회 반복 | 바로 적용 가능 | 정책 중복·누락 위험. 사후 비교안 |\n| 공통 서비스 호출 | 검사 책임·오류 기준 통일 | 선택. 동시 삽입의 고유성까지 보장하지는 않음 |",
+  "decision": "EmailAvailabilityService에서 두 테이블을 함께 확인했습니다. 발송 이후 다른 가입이 발생할 수 있으므로 최종 가입에서도 다시 검사했습니다. User에서 중복을 발견하면 OR 단락 평가로 Company 조회는 생략됩니다.",
+  "beforeCode": "// 변경 전 — 07b36f0^, AuthService.signup(): User만 확인했습니다.\n\nif (userRepository.existsByEmailNormalized(request.getEmail())) {\n    throw new Exception400(\"이미 가입된 이메일입니다.\");\n}",
+  "afterCode": "// 변경 후 — EmailAvailabilityService.validateAvailable(): 실제 공통 검사 코드입니다.\n\npublic void validateAvailable(String email) {\n    if (email == null || email.isBlank()) {\n        throw new Exception400(\"이메일을 입력해주세요.\");\n    }\n    boolean alreadyUsed = userRepository.existsByEmailNormalized(email)\n            || companyRepository.existsByEmail(email);\n    if (alreadyUsed) {\n        throw new Exception400(\"이미 사용중인 이메일입니다.\");\n    }\n}",
+  "verification": "기존 이메일 검사 테스트 10건이 통과했습니다. 빈 값·양쪽 중복 거부, 중복 시 메일 미발송, 미사용 주소 발송과 인증 세션 생성을 확인했습니다. Repository·EmailSender는 Mock이므로 실제 SMTP와 DB 동시성 검증은 아닙니다.",
+  "limitations": "exists와 insert 사이의 TOCTOU는 남습니다. 각 테이블의 UNIQUE는 교차 테이블의 중복을 보장하지 않습니다. 공통 이메일 식별 테이블과 UNIQUE 제약, 이메일 정규화 정책은 개선 후보입니다. 검사 책임 통합과 동시 요청의 고유성 보장은 다른 문제라는 점을 배웠습니다.",
+  "id": "case-032"
+},
+{
+  "memberId": "m5",
+  "title": "미승인 기업의 행사 신청 화면 접근 차단",
+  "category": "Security",
+  "tags": [
+    "Spring MVC",
+    "인가",
+    "Controller",
+    "403"
+  ],
+  "draft": false,
+  "featured": false,
+  "summary": "실제 등록은 차단됐지만 신청 화면이 열리던 문제를 발견했습니다. GET 컨트롤러에 기존 승인 검사 서비스를 연결했습니다.",
+  "background": "기업 로그인은 심사 결과 확인을 위해 허용하지만, 행사 주최 신청은 APPROVED 기업만 가능해야 했습니다.",
+  "symptoms": "미승인 기업이 GET /events/save에 직접 접근하면 403 대신 신청 화면이 열렸습니다.",
+  "analysis": "POST 저장에는 승인 검사가 있었지만 GET은 기업 계정 여부만 확인했습니다. 승인 검사 메서드는 구현돼 있었으나 호출이 누락됐습니다.",
+  "alternatives": "버튼 숨김은 직접 URL 접근을 막지 못하고, 로그인 제한은 심사 상태 확인까지 막습니다. 신청 경로에만 승인을 검사하는 방식으로 처리했습니다.",
+  "decision": "기존 validateRegistrationPermission()을 재사용해 DB의 현재 상태를 확인했습니다. 화면 진입과 실제 저장은 별개이므로 POST 검사도 유지했습니다.",
+  "beforeCode": "// 변경 전 — ad78aa4^, EventController.saveForm(): 카테고리 모델 설정은 생략했습니다.\n\nif (!identity.isCompany()) {\n    throw new Exception403(\"기업 회원만 행사 등록이 가능합니다.\");\n}\nreturn \"event/save-form\";",
+  "afterCode": "// 변경 후: 화면 반환 전에 승인 검사를 추가했습니다.\n\nif (!identity.isCompany()) {\n    throw new Exception403(\"기업 회원만 행사 등록이 가능합니다.\");\n}\neventService.validateRegistrationPermission(identity.getId());\nreturn \"event/save-form\";",
+  "verification": "수정 당시 미승인 기업으로 직접 URL에 접근해 차단되는 것을 확인했습니다. 이번에는 GET·POST의 검사 코드를 대조했으며 HTTP 테스트를 재실행하지는 않았습니다.",
+  "limitations": "GET 이후 기업 상태가 바뀔 수 있어 POST 검사도 필요합니다. 인증과 작업 인가는 다르며, 검사 메서드의 존재와 실제 요청 경로 적용 여부를 별도로 확인해야 한다는 점을 배웠습니다.",
+  "id": "case-033"
+},
+{
+  "memberId": "m5",
+  "title": "관리자 보완 사유의 응답 DTO·화면 전달 개선",
+  "category": "Backend",
+  "tags": [
+    "Response DTO",
+    "Mustache",
+    "SSR",
+    "데이터 전달"
+  ],
+  "draft": false,
+  "featured": false,
+  "summary": "일반 안내문 대신 실제 관리자 보완 사유를 전달하도록 상세·수정 DTO와 화면을 연결했습니다.",
+  "background": "보완 요청을 받은 기업은 구체적인 사유를 확인한 뒤 정보를 수정하고 재제출해야 했습니다.",
+  "symptoms": "과거 UpdateDTO는 일반 안내문을 표시했지만 실제 관리자 사유를 반영하지 않았습니다. DetailDTO에는 사유 필드가 없었습니다.",
+  "analysis": "관리자 요청 → DB 저장 → 응답 DTO → Controller 모델 → Mustache를 확인했습니다. 저장과 별개로 응답 구성·화면 전달을 보완해야 했습니다.",
+  "alternatives": "상태만 표시하면 구체적인 수정 내용을 알 수 없습니다. 화면마다 판단을 반복하기보다 DTO에서 표시 기준을 구성했습니다.",
+  "decision": "CompanyResponse의 공통 helper를 상세·수정 DTO에서 사용했습니다. FEEDBACK_NEEDED 상태일 때 관리자 사유를 반환하고, 다른 상태에서는 표시하지 않도록 했습니다.",
+  "beforeCode": "// 변경 전 — 2687273^, UpdateDTO의 일반 안내 분기 발췌: API 불일치 분기는 생략했습니다.\n\nthis.reviewReason = \"기업 인증 정보의 보완이 필요합니다.\";",
+  "afterCode": "// 변경 후 — 실제 helper와 화면 표시: 두 DTO 생성자가 helper를 호출합니다.\n\nprivate static String resolveReviewReason(Company company) {\n    if (company.getStatus() != CompanyStatus.FEEDBACK_NEEDED) {\n        return null;\n    }\n    return company.getReviewFeedback();\n}\n\n{{#reviewReason}}\n<p>{{reviewReason}}</p>\n{{/reviewReason}}",
+  "verification": "과거 웹에서 보완 사유 표시를 확인했습니다. 이번 상태별 상세 렌더링 테스트 5건은 통과했지만 실제 사유 문자열까지 검사하지는 않습니다. 관리자 심사 테스트는 39건 중 14건이 락 조회 Mock 불일치 등으로 실패해 별도 보완이 필요합니다.",
+  "limitations": "과거 데이터에 사유가 null이면 영역이 숨겨집니다. 실제 사유 출력·승인 후 숨김 테스트를 보완할 수 있습니다. DB 저장뿐 아니라 응답과 화면까지 연결해야 기능이 완성된다는 점을 배웠습니다.",
+  "id": "case-034"
+}
 ];
